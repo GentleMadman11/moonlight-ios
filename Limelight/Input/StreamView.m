@@ -430,7 +430,15 @@
 }
 
 - (UIBarButtonItem *)createButtonWithImageNamed:(NSString *)imageName backgroundColor:(UIColor *)backgroundColor target:(id)target action:(SEL)action keyCode:(NSInteger)keyCode isToggleable:(BOOL)isToggleable {
-    UIImage *image = [UIImage imageNamed:imageName];
+    UIImage *sourceImage = [UIImage imageNamed:imageName];
+    // The icon assets are 90x90 at 1x. UIButtonConfiguration sizes the button to the
+    // image instead of scaling the image to the button frame, so draw the icon at the
+    // size the old imageEdgeInsets layout produced (30pt button - 2 * 6pt inset).
+    CGSize iconSize = CGSizeMake(18, 18);
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:iconSize];
+    UIImage *image = [[renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
+        [sourceImage drawInRect:CGRectMake(0, 0, iconSize.width, iconSize.height)];
+    }] imageWithRenderingMode:sourceImage.renderingMode];
     UIButtonConfiguration *config = [UIButtonConfiguration plainButtonConfiguration];
     config.image = image;
     config.contentInsets = NSDirectionalEdgeInsetsMake(6, 6, 6, 6);
@@ -438,6 +446,12 @@
     config.background.cornerRadius = 10.0;
     UIButton *button = [UIButton buttonWithConfiguration:config primaryAction:nil];
     button.frame = CGRectMake(0, 0, 30, 30);
+    // Bar button custom views are laid out with Auto Layout, so pin the size too.
+    button.translatesAutoresizingMaskIntoConstraints = NO;
+    [NSLayoutConstraint activateConstraints:@[
+        [button.widthAnchor constraintEqualToConstant:30],
+        [button.heightAnchor constraintEqualToConstant:30],
+    ]];
     button.imageView.contentMode = UIViewContentModeScaleAspectFit;
     [button addTarget:target action:action forControlEvents:UIControlEventTouchUpInside];
     objc_setAssociatedObject(button, "keyCode", @(keyCode), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
