@@ -10,6 +10,8 @@
 #import "Utils.h"
 
 #import <VideoToolbox/VideoToolbox.h>
+#import <AVFoundation/AVFoundation.h>
+#import <objc/runtime.h>
 
 #if !__has_include(<SDL3/SDL.h>) || !__has_include("opus_multistream.h")
 #error "Missing dependencies. Please run 'python3 setup-deps.py' to fetch prebuilt libraries."
@@ -209,11 +211,52 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit)
                              decodeUnit:decodeUnit];
 }
 
+// Custom build: keep other apps' audio (YouTube, music) at full volume while streaming.
+// SDL 3.4 always adds AVAudioSessionCategoryOptionDuckOthers when it activates the
+// audio session, and ducking stays in effect until the session is deactivated, so
+// changing the category after SDL has opened the device is not enough. Instead, strip
+// DuckOthers from every setCategory:mode:options:error: call made in this process
+// (SDL's included). Set to 0 to restore upstream behavior.
+#define ML_DISABLE_AUDIO_DUCKING 1
+
+#if ML_DISABLE_AUDIO_DUCKING && TARGET_OS_IPHONE
+typedef BOOL (*MLSetCategoryModeOptionsFn)(id, SEL, AVAudioSessionCategory, AVAudioSessionMode, AVAudioSessionCategoryOptions, NSError **);
+
+static void MLInstallNoDuckAudioSessionHook(void)
+{
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        SEL sel = @selector(setCategory:mode:options:error:);
+        Class cls = object_getClass([AVAudioSession sharedInstance]);
+        Method method = class_getInstanceMethod(cls, sel);
+        if (method == NULL) {
+            Log(LOG_W, @"Audio ducking hook not installed: setCategory:mode:options:error: not found");
+            return;
+        }
+
+        __block MLSetCategoryModeOptionsFn original = NULL;
+        IMP replacement = imp_implementationWithBlock(^BOOL(id session, AVAudioSessionCategory category, AVAudioSessionMode mode, AVAudioSessionCategoryOptions options, NSError **error) {
+            options &= ~AVAudioSessionCategoryOptionDuckOthers;
+            if ([category isEqualToString:AVAudioSessionCategoryPlayback]) {
+                options |= AVAudioSessionCategoryOptionMixWithOthers;
+            }
+            return original(session, sel, category, mode, options, error);
+        });
+        original = (MLSetCategoryModeOptionsFn)method_setImplementation(method, replacement);
+        Log(LOG_I, @"Audio ducking of other apps disabled");
+    });
+}
+#endif
+
 int ArInit(int audioConfiguration, POPUS_MULTISTREAM_CONFIGURATION opusConfig, void* context, int flags)
 {
     int err;
     SDL_AudioSpec want;
     char samplesPerFrame[16];
+    
+#if ML_DISABLE_AUDIO_DUCKING && TARGET_OS_IPHONE
+    MLInstallNoDuckAudioSessionHook();
+#endif
     
     if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
         Log(LOG_E, @"Failed to initialize audio subsystem: %s\n", SDL_GetError());
