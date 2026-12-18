@@ -53,4 +53,7 @@
 // Whether GCMouse has delivered mouse button events since a mouse was last disconnected
 -(BOOL) hasReceivedMouseButtonEvents;
 
+// Custom build: one-line mouse status shown in the stats overlay
+-(NSString*) mouseDiagnosticsText;
+
 @end

@@ -32,6 +32,12 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
     id<ControllerSupportDelegate> _delegate;
     
     BOOL _receivedMouseButtonEvents;
+    // Custom build: mouse diagnostics and periodic re-scan (see refreshMice)
+    NSHashTable<GCMouse*>* _registeredMice;
+    NSTimer* _mouseScanTimer;
+    NSUInteger _mouseMoveCallbacks;
+    NSUInteger _mouseMovesSent;
+    NSUInteger _mouseScanRegistrations;
     float accumulatedDeltaX;
     float accumulatedDeltaY;
     float accumulatedScrollX;
@@ -786,6 +792,7 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
 }
 
 -(void) unregisterMouseCallbacks:(GCMouse*)mouse {
+    [_registeredMice removeObject:mouse];
     mouse.mouseInput.mouseMovedHandler = nil;
     
     mouse.mouseInput.leftButton.pressedChangedHandler = nil;
@@ -803,7 +810,13 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
 }
 
 -(void) registerMouseCallbacks:(GCMouse*) mouse {
+    if (_registeredMice == nil) {
+        _registeredMice = [NSHashTable weakObjectsHashTable];
+    }
+    [_registeredMice addObject:mouse];
+    
     mouse.mouseInput.mouseMovedHandler = ^(GCMouseInput * _Nonnull mouse, float deltaX, float deltaY) {
+        self->_mouseMoveCallbacks++;
         self->accumulatedDeltaX += deltaX / MOUSE_SPEED_DIVISOR;
         self->accumulatedDeltaY += -deltaY / MOUSE_SPEED_DIVISOR;
         
@@ -812,6 +825,7 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
         
         if (truncatedDeltaX != 0 || truncatedDeltaY != 0) {
             LiSendMouseMoveEvent(truncatedDeltaX, truncatedDeltaY);
+            self->_mouseMovesSent++;
             
             self->accumulatedDeltaX -= truncatedDeltaX;
             self->accumulatedDeltaY -= truncatedDeltaY;
@@ -1178,8 +1192,42 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
     return self;
 }
 
+// Custom build: with AssistiveTouch off, a mouse can show up in [GCMouse mice] without
+// a GCMouseDidConnectNotification reaching us (Mouse Probe, which polls, sees it).
+// Re-scan once a second and register any mouse we haven't hooked up yet.
+-(void) refreshMice
+{
+    for (GCMouse* mouse in [GCMouse mice]) {
+        if (![_registeredMice containsObject:mouse]) {
+            Log(LOG_I, @"Registering mouse found by re-scan");
+            _mouseScanRegistrations++;
+            [self registerMouseCallbacks:mouse];
+            [self updateAutoOnScreenControlMode];
+            [_delegate mousePresenceChanged];
+        }
+    }
+}
+
+-(NSString*) mouseDiagnosticsText
+{
+    return [NSString stringWithFormat:@"Mouse: %lu GCMouse, %lu hooked, %lu late hookups, raw moves %lu, sent %lu, GCMouse buttons %@",
+            (unsigned long)[GCMouse mice].count,
+            (unsigned long)_registeredMice.count,
+            (unsigned long)_mouseScanRegistrations,
+            (unsigned long)_mouseMoveCallbacks,
+            (unsigned long)_mouseMovesSent,
+            _receivedMouseButtonEvents ? @"yes" : @"no"];
+}
+
 -(void) connectionEstablished
 {
+    if (_mouseScanTimer == nil) {
+        __weak ControllerSupport* weakSelf = self;
+        _mouseScanTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer * _Nonnull timer) {
+            [weakSelf refreshMice];
+        }];
+    }
+    
     for (Controller* controller in [_controllers allValues]) {
         // Report the controller arrival to the host if we haven't done so yet
         [self reportControllerArrival:controller];
@@ -1188,6 +1236,9 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
 
 -(void) cleanup
 {
+    [_mouseScanTimer invalidate];
+    _mouseScanTimer = nil;
+    
     [[NSNotificationCenter defaultCenter] removeObserver:_controllerConnectObserver];
     [[NSNotificationCenter defaultCenter] removeObserver:_controllerDisconnectObserver];
     [[NSNotificationCenter defaultCenter] removeObserver:_mouseConnectObserver];

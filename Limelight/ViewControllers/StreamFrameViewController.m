@@ -295,6 +295,10 @@ static const CGFloat MIN_EXIT_SWIPE_DISTANCE = 100;
 
 - (void)updateStatsOverlay {
     NSString* overlayText = [self->_streamMan getStatsOverlayText];
+    NSString* mouseText = [self->_controllerSupport mouseDiagnosticsText];
+    if (mouseText != nil) {
+        overlayText = overlayText != nil ? [overlayText stringByAppendingFormat:@"\n%@", mouseText] : mouseText;
+    }
     
     dispatch_async(dispatch_get_main_queue(), ^{
         [self updateOverlayText:overlayText];
