@@ -21,6 +21,9 @@
     OnScreenControls* onScreenControls;
     
     KeyboardInputField* keyInputField;
+#if !TARGET_OS_TV
+    UIButton* keyboardButton;
+#endif
     BOOL isInputingText;
     NSMutableSet* keysDown;
     
@@ -130,6 +133,29 @@
         }];
         [self addInteraction:hingeInteraction];
     }
+    
+    // Custom build: a small, see-through keyboard button in the top-right corner,
+    // so the keyboard can be opened without a three-finger tap.
+    UIButtonConfiguration *keyboardButtonConfig = [UIButtonConfiguration plainButtonConfiguration];
+    keyboardButtonConfig.image = [UIImage systemImageNamed:@"keyboard"];
+    keyboardButtonConfig.baseForegroundColor = [UIColor whiteColor];
+    keyboardButtonConfig.background.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.5];
+    keyboardButtonConfig.background.cornerRadius = 10.0;
+    keyboardButtonConfig.contentInsets = NSDirectionalEdgeInsetsMake(6, 6, 6, 6);
+    keyboardButton = [UIButton buttonWithConfiguration:keyboardButtonConfig primaryAction:nil];
+    [keyboardButton addTarget:self action:@selector(toggleKeyboard) forControlEvents:UIControlEventTouchUpInside];
+    keyboardButton.alpha = 0.4;
+    keyboardButton.accessibilityLabel = @"Keyboard";
+    // The video is a sublayer of this view; keep the button drawn above it.
+    keyboardButton.layer.zPosition = 1000;
+    keyboardButton.translatesAutoresizingMaskIntoConstraints = NO;
+    [self addSubview:keyboardButton];
+    [NSLayoutConstraint activateConstraints:@[
+        [keyboardButton.widthAnchor constraintEqualToConstant:36],
+        [keyboardButton.heightAnchor constraintEqualToConstant:36],
+        [keyboardButton.topAnchor constraintEqualToAnchor:self.safeAreaLayoutGuide.topAnchor constant:8],
+        [keyboardButton.trailingAnchor constraintEqualToAnchor:self.safeAreaLayoutGuide.trailingAnchor constant:-8],
+    ]];
 #endif
     
     // This is critical to ensure keyboard events are delivered to this
@@ -391,61 +417,67 @@
         [touchHandler touchesBegan:touches withEvent:event];
         
         if ([[event allTouches] count] == 3) {
-            if (isInputingText) {
-                Log(LOG_D, @"Closing the keyboard");
-                [keyInputField resignFirstResponder];
-                isInputingText = false;
-            } else {
-                Log(LOG_D, @"Opening the keyboard");
-                // Prepare the textbox used to capture keyboard events.
-                keyInputField.delegate = self;
-                keyInputField.text = @"0";
-#if !TARGET_OS_TV
-                // Prepare the bar above the keyboard for more options. This is a plain view with a
-                // stack of fixed-size buttons rather than a UIToolbar: when built with the iOS 26+ SDKs,
-                // UIToolbar gives every item its own Liquid Glass capsule and padding, which makes
-                // these keys much larger than intended.
-                UIView *customToolbarView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, self.bounds.size.width, 44)];
-                customToolbarView.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-                customToolbarView.backgroundColor = [UIColor secondarySystemBackgroundColor];
-                
-                NSArray<UIBarButtonItem *> *toolbarItems = @[
-                    [self createButtonWithImageNamed:@"DoneIcon.png" backgroundColor:[UIColor clearColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0x00 isToggleable:NO],
-                    [self createButtonWithImageNamed:@"WindowsIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0x5B isToggleable:YES],
-                    [self createButtonWithImageNamed:@"EscapeIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0x1B isToggleable:NO],
-                    [self createButtonWithImageNamed:@"TabIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0x09 isToggleable:NO],
-                    [self createButtonWithImageNamed:@"ShiftIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0xA0 isToggleable:YES],
-                    [self createButtonWithImageNamed:@"ControlIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0xA2 isToggleable:YES],
-                    [self createButtonWithImageNamed:@"AltIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0xA4 isToggleable:YES],
-                    [self createButtonWithImageNamed:@"DeleteIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0x2E isToggleable:NO],
-                ];
-                NSMutableArray<UIView *> *toolbarButtons = [NSMutableArray arrayWithCapacity:toolbarItems.count];
-                for (UIBarButtonItem *item in toolbarItems) {
-                    [toolbarButtons addObject:item.customView];
-                }
-                
-                UIStackView *buttonStack = [[UIStackView alloc] initWithArrangedSubviews:toolbarButtons];
-                buttonStack.axis = UILayoutConstraintAxisHorizontal;
-                buttonStack.alignment = UIStackViewAlignmentCenter;
-                buttonStack.spacing = 12;
-                buttonStack.translatesAutoresizingMaskIntoConstraints = NO;
-                [customToolbarView addSubview:buttonStack];
-                [NSLayoutConstraint activateConstraints:@[
-                    [buttonStack.leadingAnchor constraintEqualToAnchor:customToolbarView.safeAreaLayoutGuide.leadingAnchor constant:12],
-                    [buttonStack.trailingAnchor constraintLessThanOrEqualToAnchor:customToolbarView.safeAreaLayoutGuide.trailingAnchor constant:-12],
-                    [buttonStack.centerYAnchor constraintEqualToAnchor:customToolbarView.centerYAnchor],
-                ]];
-                keyInputField.inputAccessoryView = customToolbarView;
-#endif
-                [keyInputField becomeFirstResponder];
-                [keyInputField addTarget:self action:@selector(onKeyboardPressed:) forControlEvents:UIControlEventEditingChanged];
-                
-                // Undo causes issues for our state management, so turn it off
-                [keyInputField.undoManager disableUndoRegistration];
-                
-                isInputingText = true;
-            }
+            [self toggleKeyboard];
         }
+    }
+}
+
+// Opens the on-screen keyboard (with the extra keys bar), or closes it if it's open.
+// Triggered by a three-finger tap or, in this custom build, the corner keyboard button.
+- (void)toggleKeyboard {
+    if (isInputingText) {
+        Log(LOG_D, @"Closing the keyboard");
+        [keyInputField resignFirstResponder];
+        isInputingText = false;
+    } else {
+        Log(LOG_D, @"Opening the keyboard");
+        // Prepare the textbox used to capture keyboard events.
+        keyInputField.delegate = self;
+        keyInputField.text = @"0";
+#if !TARGET_OS_TV
+        // Prepare the bar above the keyboard for more options. This is a plain view with a
+        // stack of fixed-size buttons rather than a UIToolbar: when built with the iOS 26+ SDKs,
+        // UIToolbar gives every item its own Liquid Glass capsule and padding, which makes
+        // these keys much larger than intended.
+        UIView *customToolbarView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, self.bounds.size.width, 44)];
+        customToolbarView.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+        customToolbarView.backgroundColor = [UIColor secondarySystemBackgroundColor];
+        
+        NSArray<UIBarButtonItem *> *toolbarItems = @[
+            [self createButtonWithImageNamed:@"DoneIcon.png" backgroundColor:[UIColor clearColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0x00 isToggleable:NO],
+            [self createButtonWithImageNamed:@"WindowsIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0x5B isToggleable:YES],
+            [self createButtonWithImageNamed:@"EscapeIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0x1B isToggleable:NO],
+            [self createButtonWithImageNamed:@"TabIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0x09 isToggleable:NO],
+            [self createButtonWithImageNamed:@"ShiftIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0xA0 isToggleable:YES],
+            [self createButtonWithImageNamed:@"ControlIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0xA2 isToggleable:YES],
+            [self createButtonWithImageNamed:@"AltIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0xA4 isToggleable:YES],
+            [self createButtonWithImageNamed:@"DeleteIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0x2E isToggleable:NO],
+        ];
+        NSMutableArray<UIView *> *toolbarButtons = [NSMutableArray arrayWithCapacity:toolbarItems.count];
+        for (UIBarButtonItem *item in toolbarItems) {
+            [toolbarButtons addObject:item.customView];
+        }
+        
+        UIStackView *buttonStack = [[UIStackView alloc] initWithArrangedSubviews:toolbarButtons];
+        buttonStack.axis = UILayoutConstraintAxisHorizontal;
+        buttonStack.alignment = UIStackViewAlignmentCenter;
+        buttonStack.spacing = 12;
+        buttonStack.translatesAutoresizingMaskIntoConstraints = NO;
+        [customToolbarView addSubview:buttonStack];
+        [NSLayoutConstraint activateConstraints:@[
+            [buttonStack.leadingAnchor constraintEqualToAnchor:customToolbarView.safeAreaLayoutGuide.leadingAnchor constant:12],
+            [buttonStack.trailingAnchor constraintLessThanOrEqualToAnchor:customToolbarView.safeAreaLayoutGuide.trailingAnchor constant:-12],
+            [buttonStack.centerYAnchor constraintEqualToAnchor:customToolbarView.centerYAnchor],
+        ]];
+        keyInputField.inputAccessoryView = customToolbarView;
+#endif
+        [keyInputField becomeFirstResponder];
+        [keyInputField addTarget:self action:@selector(onKeyboardPressed:) forControlEvents:UIControlEventEditingChanged];
+        
+        // Undo causes issues for our state management, so turn it off
+        [keyInputField.undoManager disableUndoRegistration];
+        
+        isInputingText = true;
     }
 }
 
