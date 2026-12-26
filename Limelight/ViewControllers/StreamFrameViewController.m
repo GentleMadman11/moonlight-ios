@@ -18,6 +18,14 @@
 #include <arpa/inet.h>
 #include <Limelight.h>
 
+// Custom build: keep the stream connected while you briefly switch to another app
+// (Info.plist declares background audio so iOS keeps the app running). The video
+// is refreshed with a new keyframe when you come back. The stream still ends if
+// Moonlight stays in the background longer than this. Set the flag to NO to restore
+// upstream behavior (end the stream as soon as the app is backgrounded).
+static const BOOL ML_KEEP_STREAM_IN_BACKGROUND = YES;
+static const NSTimeInterval ML_BACKGROUND_STREAM_TIMEOUT = 10 * 60;
+
 #if TARGET_OS_TV
 #import <AVFoundation/AVDisplayCriteria.h>
 #import <AVKit/AVDisplayManager.h>
@@ -42,6 +50,7 @@ static const CGFloat MIN_EXIT_SWIPE_DISTANCE = 100;
     StreamManager *_streamMan;
     TemporarySettings *_settings;
     NSTimer *_inactivityTimer;
+    BOOL _streamConnected;
     NSTimer *_statsUpdateTimer;
     UITapGestureRecognizer *_menuTapGestureRecognizer;
     UITapGestureRecognizer *_menuDoubleTapGestureRecognizer;
@@ -350,6 +359,7 @@ static const CGFloat MIN_EXIT_SWIPE_DISTANCE = 100;
 }
 
 - (void) returnToMainFrame {
+    _streamConnected = NO;
     // Reset display mode back to default
     [self updatePreferredDisplayMode:NO];
     
@@ -368,7 +378,7 @@ static const CGFloat MIN_EXIT_SWIPE_DISTANCE = 100;
 #if !TARGET_OS_TV
     // Terminate the stream if the app is inactive for 60 seconds
     Log(LOG_I, @"Starting inactivity termination timer");
-    _inactivityTimer = [NSTimer scheduledTimerWithTimeInterval:60
+    _inactivityTimer = [NSTimer scheduledTimerWithTimeInterval:(ML_KEEP_STREAM_IN_BACKGROUND ? ML_BACKGROUND_STREAM_TIMEOUT : 60)
                                                       target:self
                                                     selector:@selector(inactiveTimerExpired:)
                                                     userInfo:nil
@@ -391,10 +401,24 @@ static const CGFloat MIN_EXIT_SWIPE_DISTANCE = 100;
         [_inactivityTimer invalidate];
         _inactivityTimer = nil;
     }
+    
+    if (ML_KEEP_STREAM_IN_BACKGROUND && _streamConnected) {
+        // The display layer may have failed or gone stale while we were in the
+        // background. Ask the host for a keyframe so the picture comes back right away.
+        Log(LOG_I, @"Requesting keyframe after returning to the stream");
+        LiRequestIdrFrame();
+    }
 }
 
 // This fires when the home button is pressed
 - (void)applicationDidEnterBackground:(UIApplication *)application {
+    if (ML_KEEP_STREAM_IN_BACKGROUND && _streamConnected) {
+        // Leave the stream running. The inactivity timer started in
+        // applicationWillResignActive: still ends it if we stay away too long.
+        Log(LOG_I, @"Keeping stream connected in the background");
+        return;
+    }
+    
     Log(LOG_I, @"Terminating stream immediately for backgrounding");
 
     if (_inactivityTimer != nil) {
@@ -424,6 +448,8 @@ static const CGFloat MIN_EXIT_SWIPE_DISTANCE = 100;
 - (void) connectionStarted {
     Log(LOG_I, @"Connection started");
     dispatch_async(dispatch_get_main_queue(), ^{
+        self->_streamConnected = YES;
+        
         // Leave the spinner spinning until it's obscured by
         // the first frame of video.
         self->_stageLabel.hidden = YES;

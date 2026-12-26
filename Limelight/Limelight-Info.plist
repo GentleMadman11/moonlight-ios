@@ -35,6 +35,10 @@
 	</array>
 	<key>GCSupportsControllerUserInteraction</key>
 	<true/>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>audio</string>
+	</array>
 	<key>LSSupportsGameMode</key>
 	<true/>
 	<key>ITSAppUsesNonExemptEncryption</key>
