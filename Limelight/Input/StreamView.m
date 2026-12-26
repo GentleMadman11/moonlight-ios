@@ -22,7 +22,7 @@
     
     KeyboardInputField* keyInputField;
 #if !TARGET_OS_TV
-    UIButton* keyboardButton;
+    UIView* keyboardButton;
 #endif
     BOOL isInputingText;
     NSMutableSet* keysDown;
@@ -135,17 +135,32 @@
     }
     
     // Custom build: a small, see-through keyboard button in the top-right corner,
-    // so the keyboard can be opened without a three-finger tap.
-    UIButtonConfiguration *keyboardButtonConfig = [UIButtonConfiguration plainButtonConfiguration];
-    keyboardButtonConfig.image = [UIImage systemImageNamed:@"keyboard"];
-    keyboardButtonConfig.baseForegroundColor = [UIColor whiteColor];
-    keyboardButtonConfig.background.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.5];
-    keyboardButtonConfig.background.cornerRadius = 10.0;
-    keyboardButtonConfig.contentInsets = NSDirectionalEdgeInsetsMake(6, 6, 6, 6);
-    keyboardButton = [UIButton buttonWithConfiguration:keyboardButtonConfig primaryAction:nil];
-    [keyboardButton addTarget:self action:@selector(toggleKeyboard) forControlEvents:UIControlEventTouchUpInside];
+    // so the keyboard can be opened without a three-finger tap. It only reacts to a
+    // finger: mouse clicks there are passed on to the stream (and the PC), so things
+    // like a window's close button in that corner still work with the mouse.
+    keyboardButton = [[UIView alloc] init];
+    keyboardButton.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.5];
+    keyboardButton.layer.cornerRadius = 10.0;
     keyboardButton.alpha = 0.4;
+    keyboardButton.isAccessibilityElement = YES;
     keyboardButton.accessibilityLabel = @"Keyboard";
+    keyboardButton.accessibilityTraits = UIAccessibilityTraitButton;
+    UIImageView *keyboardIcon = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"keyboard"]];
+    keyboardIcon.tintColor = [UIColor whiteColor];
+    keyboardIcon.contentMode = UIViewContentModeScaleAspectFit;
+    keyboardIcon.translatesAutoresizingMaskIntoConstraints = NO;
+    [keyboardButton addSubview:keyboardIcon];
+    [NSLayoutConstraint activateConstraints:@[
+        [keyboardIcon.centerXAnchor constraintEqualToAnchor:keyboardButton.centerXAnchor],
+        [keyboardIcon.centerYAnchor constraintEqualToAnchor:keyboardButton.centerYAnchor],
+        [keyboardIcon.widthAnchor constraintEqualToConstant:24],
+        [keyboardIcon.heightAnchor constraintEqualToConstant:24],
+    ]];
+    // Finger taps only. A mouse click isn't recognized here, and the plain view passes
+    // the click up the responder chain to this StreamView, which handles it as usual.
+    UITapGestureRecognizer *keyboardTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(toggleKeyboard)];
+    keyboardTap.allowedTouchTypes = @[@(UITouchTypeDirect)];
+    [keyboardButton addGestureRecognizer:keyboardTap];
     // The video is a sublayer of this view; keep the button drawn above it.
     keyboardButton.layer.zPosition = 1000;
     keyboardButton.translatesAutoresizingMaskIntoConstraints = NO;
