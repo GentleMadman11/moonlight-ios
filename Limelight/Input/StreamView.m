@@ -16,6 +16,49 @@
 #import "RelativeTouchHandler.h"
 #import "AbsoluteTouchHandler.h"
 #import "KeyboardInputField.h"
+#if !TARGET_OS_TV
+#import <PhotosUI/PhotosUI.h>
+
+// Custom build: reference picture overlay.
+static NSString* const kRefOverlayVisibleKey = @"MLReferenceOverlayVisible";
+static NSString* const kRefOverlayCenterXKey = @"MLReferenceOverlayCenterX";
+static NSString* const kRefOverlayCenterYKey = @"MLReferenceOverlayCenterY";
+static NSString* const kRefOverlayWidthKey = @"MLReferenceOverlayWidth";
+static NSString* const kRefOverlayAlphaKey = @"MLReferenceOverlayAlpha";
+static const CGFloat kRefOverlayMaxPixels = 2048;
+
+// Image view for the reference picture. Finger touches are kept here (they move
+// and resize the picture and must not reach the PC as touch input). Anything else,
+// like a mouse click, is passed up to the StreamView as usual.
+@interface MLReferenceImageView : UIImageView
+@end
+
+@implementation MLReferenceImageView
+- (BOOL)allFingers:(NSSet<UITouch*>*)touches {
+    for (UITouch* touch in touches) {
+        if (touch.type != UITouchTypeDirect) {
+            return NO;
+        }
+    }
+    return YES;
+}
+- (void)touchesBegan:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+    if (![self allFingers:touches]) [super touchesBegan:touches withEvent:event];
+}
+- (void)touchesMoved:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+    if (![self allFingers:touches]) [super touchesMoved:touches withEvent:event];
+}
+- (void)touchesEnded:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+    if (![self allFingers:touches]) [super touchesEnded:touches withEvent:event];
+}
+- (void)touchesCancelled:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+    if (![self allFingers:touches]) [super touchesCancelled:touches withEvent:event];
+}
+@end
+
+@interface StreamView () <PHPickerViewControllerDelegate>
+@end
+#endif
 
 @implementation StreamView {
     OnScreenControls* onScreenControls;
@@ -23,6 +66,11 @@
     KeyboardInputField* keyInputField;
 #if !TARGET_OS_TV
     UIView* keyboardButton;
+    UIView* referenceButton;
+    UIImageView* referenceButtonIcon;
+    MLReferenceImageView* referenceImageView;
+    CGFloat refCenterX, refCenterY, refWidthFraction, refAlpha;
+    BOOL refVisible;
 #endif
     BOOL isInputingText;
     NSMutableSet* keysDown;
@@ -171,6 +219,8 @@
         [keyboardButton.topAnchor constraintEqualToAnchor:self.safeAreaLayoutGuide.topAnchor constant:8],
         [keyboardButton.trailingAnchor constraintEqualToAnchor:self.safeAreaLayoutGuide.trailingAnchor constant:-8],
     ]];
+    
+    [self setupReferenceOverlay];
 #endif
     
     // This is critical to ensure keyboard events are delivered to this
@@ -275,6 +325,7 @@
 
 #if !TARGET_OS_TV
     [onScreenControls updateLayout];
+    [self layoutReferenceOverlay];
 #endif
 }
 
@@ -1004,6 +1055,276 @@
 #if !TARGET_OS_TV
 - (BOOL)isMultipleTouchEnabled {
     return YES;
+}
+#endif
+
+#if !TARGET_OS_TV
+#pragma mark - Reference picture overlay (custom build)
+
+// A picture from the photo library that floats over the stream. Drag it with one
+// finger, pinch to resize. The photo button under the keyboard button shows or hides
+// it (hiding keeps the picture, its position, size and opacity); hold the button for
+// more options. Everything is remembered between streams and app launches.
+
+- (NSURL*)referenceImageURL {
+    NSURL* dir = [[NSFileManager defaultManager] URLForDirectory:NSApplicationSupportDirectory
+                                                        inDomain:NSUserDomainMask
+                                               appropriateForURL:nil
+                                                          create:YES
+                                                           error:nil];
+    return [dir URLByAppendingPathComponent:@"ReferenceOverlay.jpg"];
+}
+
+- (UIViewController*)owningViewController {
+    UIResponder* responder = self;
+    while (responder != nil && ![responder isKindOfClass:[UIViewController class]]) {
+        responder = responder.nextResponder;
+    }
+    return (UIViewController*)responder;
+}
+
+- (void)setupReferenceOverlay {
+    NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
+    refCenterX = [defaults objectForKey:kRefOverlayCenterXKey] ? [defaults doubleForKey:kRefOverlayCenterXKey] : 0.5;
+    refCenterY = [defaults objectForKey:kRefOverlayCenterYKey] ? [defaults doubleForKey:kRefOverlayCenterYKey] : 0.5;
+    refWidthFraction = [defaults objectForKey:kRefOverlayWidthKey] ? [defaults doubleForKey:kRefOverlayWidthKey] : 0.4;
+    refAlpha = [defaults objectForKey:kRefOverlayAlphaKey] ? [defaults doubleForKey:kRefOverlayAlphaKey] : 1.0;
+    refVisible = [defaults objectForKey:kRefOverlayVisibleKey] ? [defaults boolForKey:kRefOverlayVisibleKey] : YES;
+    
+    referenceImageView = [[MLReferenceImageView alloc] init];
+    referenceImageView.contentMode = UIViewContentModeScaleAspectFit;
+    referenceImageView.userInteractionEnabled = YES;
+    referenceImageView.layer.zPosition = 900;
+    referenceImageView.hidden = YES;
+    referenceImageView.image = [UIImage imageWithContentsOfFile:[self referenceImageURL].path];
+    
+    UIPanGestureRecognizer* pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(referencePanned:)];
+    pan.maximumNumberOfTouches = 1;
+    pan.allowedTouchTypes = @[@(UITouchTypeDirect)];
+    [referenceImageView addGestureRecognizer:pan];
+    UIPinchGestureRecognizer* pinch = [[UIPinchGestureRecognizer alloc] initWithTarget:self action:@selector(referencePinched:)];
+    pinch.allowedTouchTypes = @[@(UITouchTypeDirect)];
+    [referenceImageView addGestureRecognizer:pinch];
+    [self addSubview:referenceImageView];
+    
+    // Photo button, styled like the keyboard button and placed right under it.
+    referenceButton = [[UIView alloc] init];
+    referenceButton.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.5];
+    referenceButton.layer.cornerRadius = 10.0;
+    referenceButton.alpha = 0.4;
+    referenceButton.isAccessibilityElement = YES;
+    referenceButton.accessibilityLabel = @"Reference picture";
+    referenceButton.accessibilityTraits = UIAccessibilityTraitButton;
+    referenceButtonIcon = [[UIImageView alloc] init];
+    referenceButtonIcon.tintColor = [UIColor whiteColor];
+    referenceButtonIcon.contentMode = UIViewContentModeScaleAspectFit;
+    referenceButtonIcon.translatesAutoresizingMaskIntoConstraints = NO;
+    [referenceButton addSubview:referenceButtonIcon];
+    
+    UILongPressGestureRecognizer* hold = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(referenceButtonHeld:)];
+    hold.allowedTouchTypes = @[@(UITouchTypeDirect)];
+    [referenceButton addGestureRecognizer:hold];
+    UITapGestureRecognizer* tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(referenceButtonTapped)];
+    tap.allowedTouchTypes = @[@(UITouchTypeDirect)];
+    [tap requireGestureRecognizerToFail:hold];
+    [referenceButton addGestureRecognizer:tap];
+    
+    referenceButton.layer.zPosition = 1000;
+    referenceButton.translatesAutoresizingMaskIntoConstraints = NO;
+    [self addSubview:referenceButton];
+    [NSLayoutConstraint activateConstraints:@[
+        [referenceButtonIcon.centerXAnchor constraintEqualToAnchor:referenceButton.centerXAnchor],
+        [referenceButtonIcon.centerYAnchor constraintEqualToAnchor:referenceButton.centerYAnchor],
+        [referenceButtonIcon.widthAnchor constraintEqualToConstant:22],
+        [referenceButtonIcon.heightAnchor constraintEqualToConstant:22],
+        [referenceButton.widthAnchor constraintEqualToConstant:36],
+        [referenceButton.heightAnchor constraintEqualToConstant:36],
+        [referenceButton.topAnchor constraintEqualToAnchor:keyboardButton.bottomAnchor constant:8],
+        [referenceButton.trailingAnchor constraintEqualToAnchor:keyboardButton.trailingAnchor],
+    ]];
+    
+    // Buttons stay on top of the picture for taps too, not just drawing.
+    [self bringSubviewToFront:keyboardButton];
+    [self bringSubviewToFront:referenceButton];
+    
+    [self layoutReferenceOverlay];
+}
+
+- (void)layoutReferenceOverlay {
+    if (referenceImageView == nil) {
+        return;
+    }
+    
+    UIImage* image = referenceImageView.image;
+    referenceButtonIcon.image = [UIImage systemImageNamed:(image != nil && refVisible) ? @"photo.fill" : @"photo"];
+    
+    CGSize bounds = self.bounds.size;
+    if (image == nil || !refVisible || bounds.width <= 0 || image.size.width <= 0) {
+        referenceImageView.hidden = YES;
+        return;
+    }
+    
+    CGFloat width = refWidthFraction * bounds.width;
+    CGFloat height = width * image.size.height / image.size.width;
+    referenceImageView.bounds = CGRectMake(0, 0, width, height);
+    referenceImageView.center = CGPointMake(refCenterX * bounds.width, refCenterY * bounds.height);
+    referenceImageView.alpha = refAlpha;
+    referenceImageView.hidden = NO;
+}
+
+- (void)saveReferenceOverlayState {
+    NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
+    [defaults setDouble:refCenterX forKey:kRefOverlayCenterXKey];
+    [defaults setDouble:refCenterY forKey:kRefOverlayCenterYKey];
+    [defaults setDouble:refWidthFraction forKey:kRefOverlayWidthKey];
+    [defaults setDouble:refAlpha forKey:kRefOverlayAlphaKey];
+    [defaults setBool:refVisible forKey:kRefOverlayVisibleKey];
+}
+
+- (void)referencePanned:(UIPanGestureRecognizer*)gesture {
+    CGSize bounds = self.bounds.size;
+    if (bounds.width <= 0 || bounds.height <= 0) {
+        return;
+    }
+    CGPoint translation = [gesture translationInView:self];
+    [gesture setTranslation:CGPointZero inView:self];
+    // Keep the picture's center on screen so it can't get lost off the edge
+    refCenterX = MIN(MAX(refCenterX + translation.x / bounds.width, 0.0), 1.0);
+    refCenterY = MIN(MAX(refCenterY + translation.y / bounds.height, 0.0), 1.0);
+    [self layoutReferenceOverlay];
+    if (gesture.state == UIGestureRecognizerStateEnded || gesture.state == UIGestureRecognizerStateCancelled) {
+        [self saveReferenceOverlayState];
+    }
+}
+
+- (void)referencePinched:(UIPinchGestureRecognizer*)gesture {
+    CGSize bounds = self.bounds.size;
+    if (bounds.width <= 0) {
+        return;
+    }
+    refWidthFraction = MIN(MAX(refWidthFraction * gesture.scale, 60.0 / bounds.width), 3.0);
+    gesture.scale = 1.0;
+    [self layoutReferenceOverlay];
+    if (gesture.state == UIGestureRecognizerStateEnded || gesture.state == UIGestureRecognizerStateCancelled) {
+        [self saveReferenceOverlayState];
+    }
+}
+
+- (void)referenceButtonTapped {
+    if (referenceImageView.image == nil) {
+        [self chooseReferencePicture];
+        return;
+    }
+    refVisible = !refVisible;
+    [self layoutReferenceOverlay];
+    [self saveReferenceOverlayState];
+}
+
+- (void)referenceButtonHeld:(UILongPressGestureRecognizer*)gesture {
+    if (gesture.state != UIGestureRecognizerStateBegan) {
+        return;
+    }
+    
+    __weak typeof(self) weakSelf = self;
+    UIAlertController* sheet = [UIAlertController alertControllerWithTitle:@"Reference Picture"
+                                                                   message:nil
+                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Choose Picture…" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action) {
+        [weakSelf chooseReferencePicture];
+    }]];
+    if (referenceImageView.image != nil) {
+        for (NSNumber* percent in @[@100, @75, @50, @25]) {
+            CGFloat alpha = percent.doubleValue / 100.0;
+            BOOL current = fabs(refAlpha - alpha) < 0.01;
+            NSString* title = [NSString stringWithFormat:@"Opacity %@%%%@", percent, current ? @"  ✓" : @""];
+            [sheet addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction* action) {
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (strongSelf == nil) {
+                    return;
+                }
+                strongSelf->refAlpha = alpha;
+                strongSelf->refVisible = YES;
+                [strongSelf layoutReferenceOverlay];
+                [strongSelf saveReferenceOverlayState];
+                [strongSelf becomeFirstResponder];
+            }]];
+        }
+        [sheet addAction:[UIAlertAction actionWithTitle:@"Remove Picture" style:UIAlertActionStyleDestructive handler:^(UIAlertAction* action) {
+            [weakSelf removeReferencePicture];
+        }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:^(UIAlertAction* action) {
+        [weakSelf becomeFirstResponder];
+    }]];
+    sheet.popoverPresentationController.sourceView = referenceButton;
+    sheet.popoverPresentationController.sourceRect = referenceButton.bounds;
+    [[self owningViewController] presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)chooseReferencePicture {
+    PHPickerConfiguration* config = [[PHPickerConfiguration alloc] init];
+    config.filter = [PHPickerFilter imagesFilter];
+    config.selectionLimit = 1;
+    PHPickerViewController* picker = [[PHPickerViewController alloc] initWithConfiguration:config];
+    picker.delegate = self;
+    [[self owningViewController] presentViewController:picker animated:YES completion:nil];
+}
+
+- (void)picker:(PHPickerViewController*)picker didFinishPicking:(NSArray<PHPickerResult*>*)results {
+    __weak typeof(self) weakSelf = self;
+    [picker dismissViewControllerAnimated:YES completion:^{
+        // Keyboard events must keep going to the stream after the picker closes
+        [weakSelf becomeFirstResponder];
+    }];
+    
+    NSItemProvider* provider = results.firstObject.itemProvider;
+    if (provider == nil || ![provider canLoadObjectOfClass:[UIImage class]]) {
+        return;
+    }
+    
+    NSURL* fileURL = [self referenceImageURL];
+    [provider loadObjectOfClass:[UIImage class] completionHandler:^(id<NSItemProviderReading> object, NSError* error) {
+        if (![(NSObject*)object isKindOfClass:[UIImage class]]) {
+            Log(LOG_W, @"Couldn't load reference picture: %@", error);
+            return;
+        }
+        UIImage* picked = (UIImage*)object;
+        
+        // Downscale big photos and bake in their orientation, then save a copy
+        CGFloat scale = MIN(1.0, kRefOverlayMaxPixels / MAX(picked.size.width, picked.size.height));
+        CGSize size = CGSizeMake(round(picked.size.width * scale), round(picked.size.height * scale));
+        UIGraphicsImageRendererFormat* format = [UIGraphicsImageRendererFormat defaultFormat];
+        format.scale = 1.0;
+        UIImage* prepared = [[[UIGraphicsImageRenderer alloc] initWithSize:size format:format] imageWithActions:^(UIGraphicsImageRendererContext* context) {
+            [picked drawInRect:CGRectMake(0, 0, size.width, size.height)];
+        }];
+        [UIImageJPEGRepresentation(prepared, 0.9) writeToURL:fileURL atomically:YES];
+        
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (strongSelf == nil) {
+                return;
+            }
+            strongSelf->referenceImageView.image = prepared;
+            // New picture: centered, 40% of the screen width, fully visible
+            strongSelf->refCenterX = 0.5;
+            strongSelf->refCenterY = 0.5;
+            strongSelf->refWidthFraction = 0.4;
+            strongSelf->refAlpha = 1.0;
+            strongSelf->refVisible = YES;
+            [strongSelf layoutReferenceOverlay];
+            [strongSelf saveReferenceOverlayState];
+        });
+    }];
+}
+
+- (void)removeReferencePicture {
+    [[NSFileManager defaultManager] removeItemAtURL:[self referenceImageURL] error:nil];
+    referenceImageView.image = nil;
+    refVisible = YES;
+    [self layoutReferenceOverlay];
+    [self saveReferenceOverlayState];
+    [self becomeFirstResponder];
 }
 #endif
 
